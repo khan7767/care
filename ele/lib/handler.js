@@ -622,6 +622,168 @@ body {
 </html>`;
 }
 
+
+
+// Neon PostgreSQL sync support. The pool is created lazily so static pages and
+// existing authentication continue to work without opening a DB connection.
+let syncPool = null;
+async function getSyncPool() {
+    if (!process.env.DATABASE_URL) {
+        const err = new Error('Database is not configured. Add DATABASE_URL in Vercel Environment Variables.');
+        err.statusCode = 503;
+        throw err;
+    }
+    if (!syncPool) {
+        const { Pool } = require('pg');
+        syncPool = new Pool({
+            connectionString: process.env.DATABASE_URL,
+            ssl: { rejectUnauthorized: false },
+            max: 3,
+            idleTimeoutMillis: 10000,
+            connectionTimeoutMillis: 10000
+        });
+    }
+    return syncPool;
+}
+
+function sendJson(res, status, data) {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(data));
+}
+
+async function readSyncBody(req) {
+    return readJsonBody(req, 1024 * 1024);
+}
+
+const ALLOWED_SYNC_TYPES = new Set(['business_profile', 'quotation', 'bill', 'particulars', 'history', 'catalog']);
+function validSyncId(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= 160 && !/[\u0000-\u001f]/.test(value);
+}
+
+async function handleSyncPull(req, res) {
+    const active = getActiveSession(req);
+    if (!active) return sendJson(res, 401, { error: 'Unauthorized' });
+    const parsed = new URL(req.url || '/', 'http://localhost');
+    const afterRaw = parsed.searchParams.get('after') || '0';
+    const after = Number(afterRaw);
+    const limit = Math.min(500, Math.max(1, Number(parsed.searchParams.get('limit')) || 200));
+    if (!Number.isSafeInteger(after) || after < 0) return sendJson(res, 400, { error: 'Invalid sync cursor' });
+    try {
+        const pool = await getSyncPool();
+        const result = await pool.query(
+            `WITH page AS (
+                SELECT id, record_type, record_id, version, operation, device_id, created_at
+                FROM sync_events WHERE id > $1 ORDER BY id ASC LIMIT $2
+             )
+             SELECT page.id AS event_id, page.record_type, page.record_id,
+                    COALESCE(r.version, page.version) AS version,
+                    page.operation, page.device_id, page.created_at,
+                    CASE WHEN r.deleted_at IS NOT NULL THEN NULL ELSE r.payload END AS payload,
+                    (r.deleted_at IS NOT NULL) AS deleted
+             FROM page
+             LEFT JOIN sync_records r ON r.record_type = page.record_type AND r.record_id = page.record_id
+             ORDER BY page.id ASC`, [after, limit]
+        );
+        const cursor = result.rows.length ? Number(result.rows[result.rows.length - 1].event_id) : after;
+        return sendJson(res, 200, { ok: true, changes: result.rows, nextCursor: cursor, hasMore: result.rows.length === limit });
+    } catch (err) {
+        console.error('sync pull failed:', err.message);
+        return sendJson(res, err.statusCode || 503, { error: err.statusCode ? err.message : 'Sync database unavailable' });
+    }
+}
+
+async function handleSyncPush(req, res) {
+    const active = getActiveSession(req);
+    if (!active) return sendJson(res, 401, { error: 'Unauthorized' });
+    let body;
+    try { body = await readSyncBody(req); }
+    catch (err) { return sendJson(res, err.statusCode || 400, { error: err.message || 'Invalid request' }); }
+
+    const deviceId = String(body.deviceId || 'unknown').slice(0, 160);
+    const deviceName = String(body.deviceName || 'Android device').slice(0, 120);
+    const records = body.records;
+    if (!Array.isArray(records) || records.length < 1 || records.length > 100) {
+        return sendJson(res, 400, { error: 'records must contain between 1 and 100 items' });
+    }
+    const seen = new Set();
+    for (const item of records) {
+        if (!item || !ALLOWED_SYNC_TYPES.has(item.recordType) || !validSyncId(item.recordId)) {
+            return sendJson(res, 400, { error: 'Invalid record type or ID' });
+        }
+        const key = `${item.recordType}:${item.recordId}`;
+        if (seen.has(key)) return sendJson(res, 400, { error: 'Duplicate record in batch' });
+        seen.add(key);
+        if (!Number.isSafeInteger(Number(item.baseVersion ?? 0)) || Number(item.baseVersion ?? 0) < 0) {
+            return sendJson(res, 400, { error: 'Invalid baseVersion' });
+        }
+        if (item.operation !== 'delete' && (item.payload === undefined || item.payload === null || typeof item.payload !== 'object')) {
+            return sendJson(res, 400, { error: 'Each upsert requires an object payload' });
+        }
+    }
+
+    let pool;
+    try { pool = await getSyncPool(); }
+    catch (err) { return sendJson(res, err.statusCode || 503, { error: err.statusCode ? err.message : 'Sync database unavailable' }); }
+    const db = await pool.connect().catch(err => null);
+    if (!db) return sendJson(res, 503, { error: 'Sync database unavailable' });
+    try {
+        await db.query('BEGIN');
+        await db.query(
+            `INSERT INTO sync_devices (device_id, device_name, last_sync_at)
+             VALUES ($1, $2, NOW())
+             ON CONFLICT (device_id) DO UPDATE SET device_name = EXCLUDED.device_name, last_sync_at = NOW()`,
+            [deviceId, deviceName]
+        );
+
+        const conflicts = [];
+        for (const item of records) {
+            const current = await db.query(
+                'SELECT version FROM sync_records WHERE record_type = $1 AND record_id = $2 FOR UPDATE',
+                [item.recordType, item.recordId]
+            );
+            const currentVersion = current.rows.length ? Number(current.rows[0].version) : 0;
+            const baseVersion = Number(item.baseVersion ?? 0);
+            if (currentVersion !== baseVersion) {
+                conflicts.push({ recordType: item.recordType, recordId: item.recordId, expectedVersion: baseVersion, currentVersion });
+            }
+        }
+        if (conflicts.length) {
+            await db.query('ROLLBACK');
+            return sendJson(res, 409, { error: 'Version conflict', conflicts });
+        }
+
+        const accepted = [];
+        for (const item of records) {
+            const baseVersion = Number(item.baseVersion ?? 0);
+            const nextVersion = baseVersion + 1;
+            const isDelete = item.operation === 'delete';
+            const payload = isDelete ? {} : item.payload;
+            await db.query(
+                `INSERT INTO sync_records (record_type, record_id, payload, version, device_id, created_at, updated_at, deleted_at)
+                 VALUES ($1, $2, $3::jsonb, $4, $5, NOW(), NOW(), CASE WHEN $6 THEN NOW() ELSE NULL END)
+                 ON CONFLICT (record_type, record_id) DO UPDATE SET
+                    payload = EXCLUDED.payload, version = EXCLUDED.version, device_id = EXCLUDED.device_id,
+                    updated_at = NOW(), deleted_at = EXCLUDED.deleted_at`,
+                [item.recordType, item.recordId, JSON.stringify(payload), nextVersion, deviceId, isDelete]
+            );
+            await db.query(
+                `INSERT INTO sync_events (record_type, record_id, version, device_id, operation)
+                 VALUES ($1, $2, $3, $4, $5)`,
+                [item.recordType, item.recordId, nextVersion, deviceId, isDelete ? 'delete' : 'upsert']
+            );
+            accepted.push({ recordType: item.recordType, recordId: item.recordId, version: nextVersion });
+        }
+        await db.query('COMMIT');
+        return sendJson(res, 200, { ok: true, accepted });
+    } catch (err) {
+        await db.query('ROLLBACK').catch(() => {});
+        console.error('sync push failed:', err.message);
+        return sendJson(res, err.statusCode || 503, { error: err.statusCode ? err.message : 'Sync database unavailable' });
+    } finally {
+        db.release();
+    }
+}
+
 module.exports = async function handleRequest(req, res) {
     purgeExpired();
     setSecurityHeaders(res);
@@ -633,6 +795,16 @@ module.exports = async function handleRequest(req, res) {
     }
 
     const { urlPath, rawCleanUrl } = resolveRequestPath(req);
+
+    // Authenticated multi-device synchronization API.
+    if (urlPath === '/api/sync/pull' && req.method === 'GET') {
+        await handleSyncPull(req, res);
+        return;
+    }
+    if (urlPath === '/api/sync/push' && req.method === 'POST') {
+        await handleSyncPush(req, res);
+        return;
+    }
 
     // Public PWA shell resources only. No application data or authenticated API is exposed.
     const pwaResources = {
